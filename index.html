@@ -1,0 +1,549 @@
+import { useState, useEffect, useRef, useCallback } from “react”;
+
+const W = 480, H = 480;
+const MAP_W = 960, MAP_H = 960;
+const TILE = 32;
+const PLAYER_R = 14;
+const ENEMY_R = 13;
+const BULLET_R = 5;
+const PLAYER_SPEED = 3;
+const ENEMY_SPEED = 0.7;
+const BULLET_SPEED = 8;
+const SHOOT_COOLDOWN = 250;
+const ENEMY_SHOOT_COOLDOWN = 3000;
+const MAX_HP = 10;
+
+// Generate map walls
+function generateMap() {
+const walls = [];
+// Border
+for (let x = 0; x < MAP_W / TILE; x++) {
+walls.push({ x: x * TILE, y: 0, w: TILE, h: TILE });
+walls.push({ x: x * TILE, y: MAP_H - TILE, w: TILE, h: TILE });
+}
+for (let y = 1; y < MAP_H / TILE - 1; y++) {
+walls.push({ x: 0, y: y * TILE, w: TILE, h: TILE });
+walls.push({ x: MAP_W - TILE, y: y * TILE, w: TILE, h: TILE });
+}
+// Interior obstacles
+const blocks = [
+[5,5,3,2],[10,3,2,3],[18,5,3,2],[24,3,2,3],
+[5,12,2,3],[13,10,4,2],[20,10,4,2],[25,12,2,3],
+[3,18,3,2],[10,17,2,4],[17,15,6,2],[24,17,2,4],[26,18,3,2],
+[5,22,3,3],[13,22,4,2],[20,22,4,2],[22,22,3,3],
+[3,26,2,2],[10,26,3,3],[17,24,6,2],[24,26,3,3],[25,26,2,2],
+];
+blocks.forEach(([gx, gy, gw, gh]) => {
+walls.push({ x: gx*TILE, y: gy*TILE, w: gw*TILE, h: gh*TILE });
+});
+return walls;
+}
+
+function rectsOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
+return ax < bx+bw && ax+aw > bx && ay < by+bh && ay+ah > by;
+}
+
+function circleRect(cx, cy, cr, rx, ry, rw, rh) {
+const nearX = Math.max(rx, Math.min(cx, rx+rw));
+const nearY = Math.max(ry, Math.min(cy, ry+rh));
+const dx = cx - nearX, dy = cy - nearY;
+return dx*dx + dy*dy < cr*cr;
+}
+
+function dist(a, b) {
+return Math.sqrt((a.x-b.x)**2 + (a.y-b.y)**2);
+}
+
+const WALLS = generateMap();
+
+function spawnEnemies(count) {
+const enemies = [];
+// Safe open positions away from walls
+const positions = [
+{x:800,y:800},{x:130,y:800},{x:800,y:130},{x:480,y:880},
+{x:880,y:480},{x:130,y:480},{x:480,y:130},{x:720,y:720},
+{x:160,y:720},{x:720,y:160},{x:160,y:160},{x:800,y:350},
+];
+for (let i = 0; i < count; i++) {
+const pos = positions[i % positions.length];
+// Push enemy out of any wall it starts inside
+let ex = pos.x, ey = pos.y;
+for (let attempt = 0; attempt < 20; attempt++) {
+let stuck = false;
+for (const w of WALLS) {
+if (circleRect(ex, ey, ENEMY_R, w.x, w.y, w.w, w.h)) {
+// Push away from wall center
+const wcx = w.x + w.w/2, wcy = w.y + w.h/2;
+const ang = Math.atan2(ey - wcy, ex - wcx);
+ex += Math.cos(ang) * 5;
+ey += Math.sin(ang) * 5;
+stuck = true;
+}
+}
+if (!stuck) break;
+}
+enemies.push({
+id: i,
+x: ex, y: ey,
+hp: 2, maxHp: 2,
+shootTimer: Math.random()*ENEMY_SHOOT_COOLDOWN,
+color: `hsl(${(i*73)%360},80%,55%)`,
+angle: 0,
+});
+}
+return enemies;
+}
+
+export default function BrawlGame() {
+const canvasRef = useRef(null);
+const stateRef = useRef(null);
+const keysRef = useRef({});
+const touchRef = useRef({ move: null, aim: null });
+const animRef = useRef(null);
+const lastTimeRef = useRef(0);
+const [screen, setScreen] = useState(“start”); // start | game | dead | win
+const [score, setScore] = useState(0);
+const [hp, setHp] = useState(MAX_HP);
+const [enemies, setEnemies] = useState(0);
+const TOTAL_ENEMIES = 5;
+
+const initState = useCallback(() => {
+stateRef.current = {
+player: { x: MAP_W/2, y: MAP_H/2, hp: MAX_HP, shootTimer: 0, angle: 0 },
+bullets: [],
+enemyBullets: [],
+enemies: spawnEnemies(TOTAL_ENEMIES),
+particles: [],
+score: 0,
+};
+}, []);
+
+const startGame = useCallback(() => {
+initState();
+setScreen(“game”);
+setScore(0);
+setHp(MAX_HP);
+setEnemies(TOTAL_ENEMIES);
+}, [initState]);
+
+const moveCircle = useCallback((cx, cy, dx, dy) => {
+let nx = cx + dx, ny = cy + dy;
+for (const w of WALLS) {
+if (circleRect(nx, cy, PLAYER_R, w.x, w.y, w.w, w.h)) nx = cx;
+if (circleRect(cx, ny, PLAYER_R, w.x, w.y, w.w, w.h)) ny = cy;
+}
+return { x: Math.max(PLAYER_R, Math.min(MAP_W-PLAYER_R, nx)),
+y: Math.max(PLAYER_R, Math.min(MAP_H-PLAYER_R, ny)) };
+}, []);
+
+useEffect(() => {
+if (screen !== “game”) return;
+
+```
+const canvas = canvasRef.current;
+const ctx = canvas.getContext("2d");
+
+const onKey = (e, down) => { keysRef.current[e.key] = down; };
+window.addEventListener("keydown", e => onKey(e, true));
+window.addEventListener("keyup", e => onKey(e, false));
+
+let lastShot = 0;
+
+const loop = (time) => {
+  const dt = Math.min(time - lastTimeRef.current, 50);
+  lastTimeRef.current = time;
+  const s = stateRef.current;
+  const p = s.player;
+  const keys = keysRef.current;
+
+  // Player move
+  let dx = 0, dy = 0;
+  const touch = touchRef.current;
+  if (touch.move) {
+    dx = touch.move.dx * PLAYER_SPEED;
+    dy = touch.move.dy * PLAYER_SPEED;
+  } else {
+    if (keys["ArrowLeft"] || keys["a"] || keys["A"]) dx -= PLAYER_SPEED;
+    if (keys["ArrowRight"] || keys["d"] || keys["D"]) dx += PLAYER_SPEED;
+    if (keys["ArrowUp"] || keys["w"] || keys["W"]) dy -= PLAYER_SPEED;
+    if (keys["ArrowDown"] || keys["s"] || keys["S"]) dy += PLAYER_SPEED;
+  }
+  if (dx !== 0 && dy !== 0) { dx *= 0.707; dy *= 0.707; }
+  const np = moveCircle(p.x, p.y, dx, dy);
+  p.x = np.x; p.y = np.y;
+
+  // Player shoot direction
+  let aimAngle = p.angle;
+  if (touch.aim) {
+    aimAngle = Math.atan2(touch.aim.dy, touch.aim.dx);
+    p.angle = aimAngle;
+    if (time - lastShot > SHOOT_COOLDOWN) {
+      lastShot = time;
+      s.bullets.push({ x: p.x, y: p.y, vx: Math.cos(aimAngle)*BULLET_SPEED, vy: Math.sin(aimAngle)*BULLET_SPEED, life: 60 });
+    }
+  } else if (keys[" "] || keys["z"]) {
+    if (time - lastShot > SHOOT_COOLDOWN) {
+      lastShot = time;
+      s.bullets.push({ x: p.x, y: p.y, vx: Math.cos(aimAngle)*BULLET_SPEED, vy: Math.sin(aimAngle)*BULLET_SPEED, life: 60 });
+    }
+  }
+  if (dx !== 0 || dy !== 0) p.angle = Math.atan2(dy, dx);
+
+  // Move bullets
+  s.bullets = s.bullets.filter(b => {
+    b.x += b.vx; b.y += b.vy; b.life--;
+    if (b.life <= 0) return false;
+    for (const w of WALLS) if (circleRect(b.x, b.y, BULLET_R, w.x, w.y, w.w, w.h)) return false;
+    return true;
+  });
+
+  // Enemy bullets
+  s.enemyBullets = s.enemyBullets.filter(b => {
+    b.x += b.vx; b.y += b.vy; b.life--;
+    if (b.life <= 0) return false;
+    for (const w of WALLS) if (circleRect(b.x, b.y, BULLET_R, w.x, w.y, w.w, w.h)) return false;
+    // Hit player
+    if (dist(b, p) < PLAYER_R + BULLET_R) {
+      p.hp = Math.max(0, p.hp - 1);
+      setHp(p.hp);
+      for (let i=0;i<6;i++) s.particles.push({x:p.x,y:p.y,vx:(Math.random()-0.5)*4,vy:(Math.random()-0.5)*4,life:20,color:"#ff4466"});
+      return false;
+    }
+    return true;
+  });
+
+  // Enemies
+  s.enemies = s.enemies.filter(e => {
+    // Move toward player with wall avoidance
+    const angle = Math.atan2(p.y - e.y, p.x - e.x);
+    e.angle = angle;
+    const edx = Math.cos(angle) * ENEMY_SPEED;
+    const edy = Math.sin(angle) * ENEMY_SPEED;
+    let enx = e.x + edx, eny = e.y + edy;
+    for (const w of WALLS) {
+      if (circleRect(enx, e.y, ENEMY_R, w.x, w.y, w.w, w.h)) enx = e.x;
+      if (circleRect(e.x, eny, ENEMY_R, w.x, w.y, w.w, w.h)) eny = e.y;
+    }
+    e.x = Math.max(ENEMY_R, Math.min(MAP_W-ENEMY_R, enx));
+    e.y = Math.max(ENEMY_R, Math.min(MAP_H-ENEMY_R, eny));
+
+    // Push out of walls if stuck
+    for (const w of WALLS) {
+      if (circleRect(e.x, e.y, ENEMY_R, w.x, w.y, w.w, w.h)) {
+        const wcx = w.x + w.w/2, wcy = w.y + w.h/2;
+        const ang = Math.atan2(e.y - wcy, e.x - wcx);
+        e.x += Math.cos(ang) * 3;
+        e.y += Math.sin(ang) * 3;
+      }
+    }
+
+    // Shoot
+    e.shootTimer -= dt;
+    if (e.shootTimer <= 0) {
+      e.shootTimer = ENEMY_SHOOT_COOLDOWN;
+      const d = dist(e, p);
+      if (d < 400) {
+        const sa = Math.atan2(p.y-e.y, p.x-e.x);
+        s.enemyBullets.push({x:e.x,y:e.y,vx:Math.cos(sa)*5,vy:Math.sin(sa)*5,life:80});
+      }
+    }
+
+    // Hit by player bullet
+    s.bullets = s.bullets.filter(b => {
+      if (dist(b, e) < ENEMY_R + BULLET_R) {
+        e.hp--;
+        for (let i=0;i<8;i++) s.particles.push({x:e.x,y:e.y,vx:(Math.random()-0.5)*5,vy:(Math.random()-0.5)*5,life:25,color:e.color});
+        return false;
+      }
+      return true;
+    });
+
+    if (e.hp <= 0) {
+      s.score++;
+      setScore(s.score);
+      for (let i=0;i<15;i++) s.particles.push({x:e.x,y:e.y,vx:(Math.random()-0.5)*8,vy:(Math.random()-0.5)*8,life:35,color:e.color});
+      return false;
+    }
+    return true;
+  });
+
+  setEnemies(s.enemies.length);
+
+  // Particles
+  s.particles = s.particles.filter(pt => { pt.x+=pt.vx;pt.y+=pt.vy;pt.vx*=0.9;pt.vy*=0.9;pt.life--;return pt.life>0; });
+
+  // Check win/lose
+  if (p.hp <= 0) { setScreen("dead"); cancelAnimationFrame(animRef.current); return; }
+  if (s.enemies.length === 0) { setScreen("win"); cancelAnimationFrame(animRef.current); return; }
+
+  // Draw
+  const cam = {
+    x: Math.max(0, Math.min(MAP_W-W, p.x - W/2)),
+    y: Math.max(0, Math.min(MAP_H-H, p.y - H/2)),
+  };
+
+  // Background
+  ctx.fillStyle = "#1a2a1a";
+  ctx.fillRect(0, 0, W, H);
+
+  // Grid
+  ctx.strokeStyle = "rgba(255,255,255,0.04)";
+  ctx.lineWidth = 1;
+  for (let gx = -((cam.x % TILE)|0); gx < W; gx += TILE) { ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke(); }
+  for (let gy = -((cam.y % TILE)|0); gy < H; gy += TILE) { ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke(); }
+
+  // Walls
+  ctx.fillStyle = "#2d4a2d";
+  ctx.strokeStyle = "#3d6a3d";
+  ctx.lineWidth = 2;
+  WALLS.forEach(w => {
+    const wx = w.x - cam.x, wy = w.y - cam.y;
+    if (wx+w.w<0||wx>W||wy+w.h<0||wy>H) return;
+    ctx.fillRect(wx, wy, w.w, w.h);
+    ctx.strokeRect(wx, wy, w.w, w.h);
+  });
+
+  // Particles
+  s.particles.forEach(pt => {
+    ctx.globalAlpha = pt.life/35;
+    ctx.fillStyle = pt.color;
+    ctx.beginPath();
+    ctx.arc(pt.x-cam.x, pt.y-cam.y, 4, 0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+
+  // Enemy bullets
+  s.enemyBullets.forEach(b => {
+    ctx.fillStyle = "#ff6644";
+    ctx.shadowColor = "#ff6644";
+    ctx.shadowBlur = 8;
+    ctx.beginPath();
+    ctx.arc(b.x-cam.x, b.y-cam.y, BULLET_R, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  });
+
+  // Player bullets
+  s.bullets.forEach(b => {
+    ctx.fillStyle = "#44ddff";
+    ctx.shadowColor = "#44ddff";
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(b.x-cam.x, b.y-cam.y, BULLET_R, 0, Math.PI*2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  });
+
+  // Enemies
+  s.enemies.forEach(e => {
+    const ex = e.x - cam.x, ey = e.y - cam.y;
+    if (ex<-40||ex>W+40||ey<-40||ey>H+40) return;
+    // Shadow
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.beginPath(); ctx.ellipse(ex, ey+ENEMY_R, ENEMY_R*0.8, ENEMY_R*0.3, 0, 0, Math.PI*2); ctx.fill();
+    // Body
+    ctx.fillStyle = e.color;
+    ctx.strokeStyle = "rgba(255,255,255,0.3)";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(ex, ey, ENEMY_R, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    // Eye
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(ex+Math.cos(e.angle)*6, ey+Math.sin(e.angle)*6, 4, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = "#222";
+    ctx.beginPath(); ctx.arc(ex+Math.cos(e.angle)*7, ey+Math.sin(e.angle)*7, 2, 0, Math.PI*2); ctx.fill();
+    // HP bar
+    const barW = ENEMY_R*2;
+    ctx.fillStyle = "#333"; ctx.fillRect(ex-ENEMY_R, ey-ENEMY_R-8, barW, 4);
+    ctx.fillStyle = "#ff4444"; ctx.fillRect(ex-ENEMY_R, ey-ENEMY_R-8, barW*(e.hp/e.maxHp), 4);
+  });
+
+  // Player
+  const px = p.x - cam.x, py = p.y - cam.y;
+  ctx.fillStyle = "rgba(0,0,0,0.3)";
+  ctx.beginPath(); ctx.ellipse(px, py+PLAYER_R, PLAYER_R*0.8, PLAYER_R*0.3, 0, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = "#44aaff";
+  ctx.strokeStyle = "#88ddff";
+  ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(px, py, PLAYER_R, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+  // Player star
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 14px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("★", px, py);
+  // Gun
+  ctx.strokeStyle = "#88ddff";
+  ctx.lineWidth = 4;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.lineTo(px+Math.cos(p.angle)*20, py+Math.sin(p.angle)*20);
+  ctx.stroke();
+
+  // HUD - HP
+  for (let i = 0; i < MAX_HP; i++) {
+    ctx.fillStyle = i < p.hp ? "#ff4466" : "#333";
+    ctx.beginPath(); ctx.arc(20 + i*22, 20, 8, 0, Math.PI*2); ctx.fill();
+  }
+
+  animRef.current = requestAnimationFrame(loop);
+};
+
+animRef.current = requestAnimationFrame(loop);
+return () => {
+  cancelAnimationFrame(animRef.current);
+  window.removeEventListener("keydown", e => onKey(e, true));
+  window.removeEventListener("keyup", e => onKey(e, false));
+};
+```
+
+}, [screen, moveCircle]);
+
+// Touch joystick handlers
+const leftRef = useRef(null);
+const rightRef = useRef(null);
+
+const handleTouchStart = (side, e) => {
+e.preventDefault();
+const touch = e.changedTouches[0];
+const rect = e.currentTarget.getBoundingClientRect();
+const cx = rect.left + rect.width/2;
+const cy = rect.top + rect.height/2;
+if (side === “left”) {
+leftRef.current = { id: touch.identifier, cx, cy };
+} else {
+rightRef.current = { id: touch.identifier, cx, cy };
+}
+};
+
+const handleTouchMove = (side, e) => {
+e.preventDefault();
+const ref = side === “left” ? leftRef : rightRef;
+if (!ref.current) return;
+const touch = Array.from(e.touches).find(t => t.identifier === ref.current.id);
+if (!touch) return;
+const dx = touch.clientX - ref.current.cx;
+const dy = touch.clientY - ref.current.cy;
+const len = Math.sqrt(dx*dx+dy*dy) || 1;
+const norm = Math.min(len, 40) / 40;
+if (side === “left”) {
+touchRef.current.move = { dx: (dx/len)*norm, dy: (dy/len)*norm };
+} else {
+touchRef.current.aim = { dx: dx/len, dy: dy/len };
+}
+};
+
+const handleTouchEnd = (side, e) => {
+e.preventDefault();
+if (side === “left”) touchRef.current.move = null;
+else touchRef.current.aim = null;
+};
+
+const styles = {
+container: {
+width: W, maxWidth: “100%”,
+background: “#0d1a0d”,
+borderRadius: 16,
+overflow: “hidden”,
+fontFamily: “‘Segoe UI’, sans-serif”,
+userSelect: “none”,
+margin: “0 auto”,
+boxShadow: “0 0 40px rgba(0,255,100,0.15)”,
+},
+screen: {
+width: W, height: H,
+display: “flex”, flexDirection: “column”,
+alignItems: “center”, justifyContent: “center”,
+background: “linear-gradient(135deg, #0d1a0d, #1a2d1a)”,
+},
+title: { fontSize: 36, fontWeight: 900, color: “#44ff88”, textShadow: “0 0 20px #44ff88”, marginBottom: 8 },
+sub: { fontSize: 14, color: “#88aa88”, marginBottom: 32 },
+btn: {
+background: “#44ff88”, color: “#0d1a0d”, border: “none”,
+padding: “14px 40px”, borderRadius: 30, fontSize: 18, fontWeight: 700,
+cursor: “pointer”, boxShadow: “0 0 20px rgba(68,255,136,0.4)”,
+},
+hud: {
+display: “flex”, justifyContent: “space-between”, alignItems: “center”,
+padding: “8px 16px”, background: “#0a150a”,
+},
+hudText: { color: “#44ff88”, fontSize: 13, fontWeight: 700 },
+controls: {
+display: “flex”, justifyContent: “space-between”, padding: “12px 16px”,
+background: “#0a150a”, gap: 12,
+},
+joystick: {
+width: 100, height: 100, borderRadius: “50%”,
+background: “rgba(68,255,136,0.08)”,
+border: “2px solid rgba(68,255,136,0.2)”,
+display: “flex”, alignItems: “center”, justifyContent: “center”,
+color: “rgba(68,255,136,0.4)”, fontSize: 11, letterSpacing: 1,
+touchAction: “none”,
+},
+};
+
+if (screen === “start”) return (
+<div style={styles.container}>
+<div style={styles.screen}>
+<div style={styles.title}>⚡ BRAWLIO</div>
+<div style={styles.sub}>サバイバル — 敵を全員倒せ！</div>
+<div style={{color:”#556655”,fontSize:12,marginBottom:24,textAlign:“center”,lineHeight:1.8}}>
+PC: WASD移動 / スペースで射撃<br/>
+スマホ: 左ジョイで移動 / 右ジョイで射撃
+</div>
+<button style={styles.btn} onClick={startGame}>START</button>
+</div>
+</div>
+);
+
+if (screen === “dead”) return (
+<div style={styles.container}>
+<div style={styles.screen}>
+<div style={{…styles.title, color:”#ff4466”, textShadow:“0 0 20px #ff4466”}}>💀 DEAD</div>
+<div style={{color:”#aa6666”,fontSize:18,marginBottom:8}}>倒した敵: {score} / {TOTAL_ENEMIES}</div>
+<div style={{color:”#556655”,fontSize:13,marginBottom:32}}>もう一度挑戦しよう！</div>
+<button style={styles.btn} onClick={startGame}>RETRY</button>
+</div>
+</div>
+);
+
+if (screen === “win”) return (
+<div style={styles.container}>
+<div style={styles.screen}>
+<div style={{…styles.title, color:”#ffdd44”, textShadow:“0 0 20px #ffdd44”}}>🏆 WIN!</div>
+<div style={{color:”#aaaa66”,fontSize:18,marginBottom:8}}>全員倒した！</div>
+<div style={{color:”#556655”,fontSize:13,marginBottom:32}}>さすが！</div>
+<button style={styles.btn} onClick={startGame}>もう一度</button>
+</div>
+</div>
+);
+
+return (
+<div style={styles.container}>
+<div style={styles.hud}>
+<div style={styles.hudText}>❤️ {“●”.repeat(hp)}{“○”.repeat(MAX_HP-hp)}</div>
+<div style={styles.hudText}>残り敵: {enemies}</div>
+<div style={styles.hudText}>撃破: {score}</div>
+</div>
+<canvas ref={canvasRef} width={W} height={H} style={{display:“block”,maxWidth:“100%”}} />
+<div style={styles.controls}>
+<div style={styles.joystick}
+onTouchStart={e=>handleTouchStart(“left”,e)}
+onTouchMove={e=>handleTouchMove(“left”,e)}
+onTouchEnd={e=>handleTouchEnd(“left”,e)}>
+MOVE
+</div>
+<div style={{display:“flex”,alignItems:“center”,color:”#334433”,fontSize:11,textAlign:“center”,lineHeight:1.6}}>
+PC:<br/>WASD+SPACE
+</div>
+<div style={styles.joystick}
+onTouchStart={e=>handleTouchStart(“right”,e)}
+onTouchMove={e=>handleTouchMove(“right”,e)}
+onTouchEnd={e=>handleTouchEnd(“right”,e)}>
+SHOOT
+</div>
+</div>
+</div>
+);
+}
